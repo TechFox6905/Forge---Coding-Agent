@@ -125,6 +125,17 @@ class TaskListUpdated:
 
 
 @dataclass(frozen=True, slots=True)
+class ModelRetryNotice:
+    """Transient model error (e.g. 503 or rate limit); the loop is waiting to retry."""
+
+    attempt: int
+    max_attempts: int
+    delay_s: float
+    reason: str
+    kind: Literal["model_retry_notice"] = "model_retry_notice"
+
+
+@dataclass(frozen=True, slots=True)
 class AgentError:
     """An error the harness surfaces to the user instead of crashing the REPL.
 
@@ -147,5 +158,6 @@ Event = (
     | PermissionRequested
     | AskUserRequested
     | TaskListUpdated
+    | ModelRetryNotice
     | AgentError
 )

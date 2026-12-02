@@ -30,6 +30,10 @@ more *legs*; the handler:
   a plain ``str``;
 * **carries ``message_history`` across turns** — after every leg it replaces its history with
   ``run.all_messages()``;
+* **automatically continues on transient ``503`` and rate-limit errors** — captures completed
+  messages from a failed leg (dropping any trailing incomplete model response), emits a
+  :class:`~forge.entities.events.ModelRetryNotice`, waits with exponential backoff (waking early
+  on cooperative abort), and resumes at the ``MODEL_REQUEST`` boundary;
 * **yields ``WOULD_STOP`` at the end of a turn** and, if the runner hands back a follow-up,
   runs one more leg with that follow-up as the next user prompt.
 
@@ -40,16 +44,24 @@ deferred pause + resume is still one atomic turn.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING
 
 from pydantic_ai import Agent, DeferredToolRequests, ToolDenied
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelHTTPError,
+    ModelRateLimitError,
+    ModelUnavailableError,
+)
 from pydantic_ai.messages import (
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     ModelMessage,
     ModelRequest,
+    ModelResponse,
     PartDeltaEvent,
     PartStartEvent,
     RetryPromptPart,
@@ -65,6 +77,7 @@ from pydantic_ai.tools import DeferredToolResults
 
 from forge import observability
 from forge.agent.deps import AgentDeps
+from forge.config.settings import settings
 from forge.entities import events
 from forge.entities.permissions import PermissionOutcome, PermissionRequest
 from forge.harness.runner import Boundary, TurnContext
@@ -74,6 +87,84 @@ if TYPE_CHECKING:
     from forge.context.session_log import SessionLog
 
 logger = logging.getLogger(__name__)
+
+_RETRYABLE_STATUS_CODES = frozenset({429, 503, 529})
+
+
+class _RetryableModelFailure(Exception):
+    """Internal carrier for a transient model failure and how far the leg progressed."""
+
+    def __init__(
+        self,
+        cause: Exception,
+        *,
+        model_progressed: bool,
+        deferred_consumed: bool,
+        history_advanced: bool,
+    ) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+        self.model_progressed = model_progressed
+        self.deferred_consumed = deferred_consumed
+        self.history_advanced = history_advanced
+
+
+def _is_retryable_model_error(exc: BaseException) -> bool:
+    """True for transient 503 / rate-limit errors where automatic continuation can recover."""
+    if isinstance(exc, (ModelRateLimitError, ModelUnavailableError)):
+        return True
+    return isinstance(exc, ModelHTTPError) and exc.status_code in _RETRYABLE_STATUS_CODES
+
+
+def _format_retry_reason(exc: Exception) -> str:
+    """Short single-line description of a retryable model error for the TUI notice."""
+    if isinstance(exc, ModelHTTPError):
+        return f"status_code {exc.status_code}"
+    if isinstance(exc, ModelRateLimitError):
+        return "rate limit"
+    return "model unavailable"
+
+
+def _compute_retry_delay(
+    exc: Exception,
+    attempt: int,
+    *,
+    initial_delay_s: float,
+    max_delay_s: float,
+) -> float:
+    """Compute exponential backoff delay (seconds), honoring ``retry_after`` if present."""
+    if max_delay_s <= 0:
+        return 0.0
+    backoff = initial_delay_s * (2 ** max(0, attempt - 1))
+    retry_after = exc.retry_after if isinstance(exc, ModelAPIError) else None
+    if retry_after is not None and retry_after > 0:
+        backoff = max(backoff, retry_after)
+    return min(backoff, max_delay_s)
+
+
+async def _sleep_until_retry(delay_s: float, abort_event: asyncio.Event | None) -> None:
+    """Wait ``delay_s`` seconds before retrying, waking immediately if ``abort_event`` fires."""
+    if delay_s <= 0:
+        return
+    if abort_event is None:
+        await asyncio.sleep(delay_s)
+        return
+    if abort_event.is_set():
+        return
+    try:
+        await asyncio.wait_for(abort_event.wait(), timeout=delay_s)
+    except TimeoutError:
+        return
+
+
+def _clean_failed_leg_history(
+    run_messages: list[ModelMessage], *, prior_len: int
+) -> list[ModelMessage]:
+    """Keep completed messages from a failed leg, dropping any trailing incomplete response."""
+    cleaned = list(run_messages)
+    if len(cleaned) > prior_len and isinstance(cleaned[-1], ModelResponse):
+        cleaned.pop()
+    return cleaned
 
 
 class AgentTurnHandler:
@@ -105,6 +196,9 @@ class AgentTurnHandler:
         session_log: SessionLog | None = None,
         session_id: str | None = None,
         message_history: list[ModelMessage] | None = None,
+        max_retries: int | None = None,
+        retry_initial_delay_s: float | None = None,
+        retry_max_delay_s: float | None = None,
     ) -> None:
         self._agent = agent
         self._deps = deps
@@ -124,6 +218,19 @@ class AgentTurnHandler:
         # tool_call_ids that have already emitted a ToolCallStarted. A gated call is streamed on
         # both the deferred-pause leg and the resume leg, so we announce each call only once.
         self._announced_tool_calls: set[str] = set()
+        self._max_retries = max(
+            0, settings.model_max_retries if max_retries is None else max_retries
+        )
+        self._retry_initial_delay_s = max(
+            0.0,
+            settings.model_retry_initial_delay_s
+            if retry_initial_delay_s is None
+            else retry_initial_delay_s,
+        )
+        self._retry_max_delay_s = max(
+            0.0,
+            settings.model_retry_max_delay_s if retry_max_delay_s is None else retry_max_delay_s,
+        )
 
     async def __call__(self, ctx: TurnContext) -> AsyncGenerator[Boundary, list[str]]:
         """Run one harness turn as a sequence of legs (ADR-001 §3-4).
@@ -145,6 +252,8 @@ class AgentTurnHandler:
         """
         next_prompt: str | None = ctx.prompt
         pending_results: DeferredToolResults | None = None
+        resume_history_request = False
+        consecutive_retries = 0
 
         with observability.root_span(
             "chat_turn", thread_id=self._session_id, input=ctx.prompt
@@ -153,22 +262,75 @@ class AgentTurnHandler:
                 # --- model-request boundary: drain steering, then make the request (§4) ---
                 steering = yield Boundary.MODEL_REQUEST
 
-                if pending_results is not None:
-                    # Deferred resume leg: there is no new prompt, so append any steering to the
-                    # history as a user message *before* the resume (closes task 004's carryover).
-                    self._append_steering(steering)
-                    output = await self._run_leg(ctx, deferred_results=pending_results)
-                    pending_results = None
-                else:
-                    prompt = self._compose_prompt(next_prompt, steering)
-                    next_prompt = None
-                    if prompt is None:
-                        # Nothing to ask the model: stop cleanly (drain follow-up below).
-                        output = ""
-                        model_executed = False
-                    else:
-                        output = await self._run_leg(ctx, prompt=prompt)
+                active_prompt: str | None = None
+                was_resuming_history = resume_history_request
+                try:
+                    if pending_results is not None:
+                        # Deferred resume leg: there is no new prompt, so append any steering to the
+                        # history as a user message *before* the resume (closes task 004's carryover).
+                        self._append_steering(steering)
+                        output = await self._run_leg(ctx, deferred_results=pending_results)
+                        pending_results = None
                         model_executed = True
+                    elif resume_history_request:
+                        # Continuation leg after a transient 503/rate-limit error: the failed
+                        # request is already at the tail of ``message_history``.
+                        self._append_steering(steering)
+                        resume_history_request = False
+                        output = await self._run_leg(ctx)
+                        model_executed = True
+                    else:
+                        active_prompt = self._compose_prompt(next_prompt, steering)
+                        next_prompt = None
+                        if active_prompt is None:
+                            # Nothing to ask the model: stop cleanly (drain follow-up below).
+                            output = ""
+                            model_executed = False
+                        else:
+                            output = await self._run_leg(ctx, prompt=active_prompt)
+                            model_executed = True
+                except _RetryableModelFailure as failure:
+                    if failure.model_progressed:
+                        consecutive_retries = 0
+                    if consecutive_retries >= self._max_retries:
+                        raise failure.cause from failure.cause.__cause__
+
+                    consecutive_retries += 1
+                    delay_s = _compute_retry_delay(
+                        failure.cause,
+                        consecutive_retries,
+                        initial_delay_s=self._retry_initial_delay_s,
+                        max_delay_s=self._retry_max_delay_s,
+                    )
+                    reason = _format_retry_reason(failure.cause)
+                    logger.warning(
+                        "transient model error (%s); retrying %d/%d in %.1fs",
+                        reason,
+                        consecutive_retries,
+                        self._max_retries,
+                        delay_s,
+                    )
+                    ctx.emit(
+                        events.ModelRetryNotice(
+                            attempt=consecutive_retries,
+                            max_attempts=self._max_retries,
+                            delay_s=delay_s,
+                            reason=reason,
+                        )
+                    )
+                    await _sleep_until_retry(delay_s, ctx.abort_event)
+
+                    if pending_results is not None:
+                        if failure.deferred_consumed:
+                            pending_results = None
+                            resume_history_request = True
+                    elif was_resuming_history or failure.history_advanced:
+                        resume_history_request = True
+                    else:
+                        next_prompt = active_prompt
+                    continue
+
+                consecutive_retries = 0
 
                 if isinstance(output, DeferredToolRequests):
                     # A gated tool paused the run: resolve approvals and loop back to resume.
@@ -247,20 +409,45 @@ class AgentTurnHandler:
         """Run one ``agent.iter()`` leg; return its output and update history.
 
         A *prompt* leg passes ``user_prompt``; a *deferred resume* leg passes
-        ``deferred_tool_results`` and no prompt. Either way the model nodes are streamed into
-        events and the whole conversation is carried into ``message_history``.
+        ``deferred_tool_results`` and no prompt; a *retry continuation* leg passes neither. Either
+        way the model nodes are streamed into events and the whole conversation is carried into
+        ``message_history``. On a retryable 503/rate-limit failure, completed messages from the
+        leg are preserved (minus any trailing incomplete model response) before raising
+        ``_RetryableModelFailure`` so the turn loop can resume automatically.
         """
-        async with self._agent.iter(
-            prompt,
-            deps=self._deps,
-            message_history=self.message_history,
-            deferred_tool_results=deferred_results,
-        ) as run:
-            async for node in run:
-                if Agent.is_model_request_node(node):
-                    await self._stream_model_node(ctx, node, run)
-                elif Agent.is_call_tools_node(node):
-                    await self._stream_tool_node(ctx, node, run)
+        prior_len = len(self.message_history)
+        model_progressed = False
+        deferred_consumed = False
+        run_messages: list[ModelMessage] | None = None
+        try:
+            async with self._agent.iter(
+                prompt,
+                deps=self._deps,
+                message_history=self.message_history,
+                deferred_tool_results=deferred_results,
+            ) as run:
+                try:
+                    async for node in run:
+                        if Agent.is_model_request_node(node):
+                            await self._stream_model_node(ctx, node, run)
+                            model_progressed = True
+                        elif Agent.is_call_tools_node(node):
+                            await self._stream_tool_node(ctx, node, run)
+                            if deferred_results is not None:
+                                deferred_consumed = True
+                finally:
+                    run_messages = run.all_messages()
+        except Exception as exc:
+            if not _is_retryable_model_error(exc):
+                raise
+            if run_messages is not None:
+                self.message_history = _clean_failed_leg_history(run_messages, prior_len=prior_len)
+            raise _RetryableModelFailure(
+                exc,
+                model_progressed=model_progressed,
+                deferred_consumed=deferred_consumed,
+                history_advanced=len(self.message_history) > prior_len,
+            ) from exc
         # Carry the whole conversation (prior history + this leg) into the next turn.
         self.message_history = run.all_messages()
         return run.result.output

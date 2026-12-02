@@ -756,3 +756,298 @@ async def test_session_log_persists_only_new_messages_per_turn(agent, tmp_path):
     second_turn_raw = json.dumps(json.loads(lines[2]))
     assert "BETA-PROMPT" in second_turn_raw
     assert "ALPHA-PROMPT" not in second_turn_raw  # only this turn's new messages
+
+
+# --- automatic continuation on transient 503 / rate-limit errors ----------------------------
+
+
+async def test_retries_503_automatically_and_completes_turn(agent):
+    """A 503 ModelUnavailableError retries automatically without dropping back to the prompt."""
+    from pydantic_ai.exceptions import ModelHTTPError, ModelUnavailableError
+
+    emitted: list[events.Event] = []
+    handler = AgentTurnHandler(
+        agent, deps=_deps(emitted.append), max_retries=3, retry_initial_delay_s=0.0
+    )
+
+    calls = 0
+
+    async def flaky_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ModelHTTPError.for_category(
+                ModelUnavailableError, status_code=503, model_name="gemini", body="overloaded"
+            )
+        yield "recovered answer"
+
+    with agent.override(model=FunctionModel(stream_function=flaky_stream)):
+        runner = Runner(handler, on_event=emitted.append)
+        await runner.submit("hello", InputIntent.STEER)
+        await runner.wait_idle()
+
+    assert calls == 2
+    assert not [e for e in emitted if isinstance(e, events.AgentError)]
+    notices = [e for e in emitted if isinstance(e, events.ModelRetryNotice)]
+    assert len(notices) == 1
+    assert notices[0].attempt == 1
+    assert "503" in notices[0].reason
+    answer = "".join(e.text for e in emitted if isinstance(e, events.AssistantTextDelta))
+    assert answer == "recovered answer"
+    finished = [e for e in emitted if isinstance(e, events.TurnFinished)]
+    assert finished and finished[-1].aborted is False
+
+
+async def test_retries_rate_limit_429_and_honors_retry_after(agent, mocker):
+    """A 429 ModelRateLimitError retries automatically and honors ``retry_after``."""
+    from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError
+
+    emitted: list[events.Event] = []
+    handler = AgentTurnHandler(
+        agent,
+        deps=_deps(emitted.append),
+        max_retries=2,
+        retry_initial_delay_s=1.0,
+        retry_max_delay_s=30.0,
+    )
+    sleep_mock = mocker.patch("forge.agent.loop._sleep_until_retry", return_value=None)
+
+    calls = 0
+
+    async def rate_limited_stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ModelHTTPError.for_category(
+                ModelRateLimitError,
+                status_code=429,
+                model_name="gemini",
+                body="rate limit",
+                retry_after=12.5,
+            )
+        yield "after rate limit"
+
+    with agent.override(model=FunctionModel(stream_function=rate_limited_stream)):
+        runner = Runner(handler, on_event=emitted.append)
+        await runner.submit("go", InputIntent.STEER)
+        await runner.wait_idle()
+
+    assert calls == 2
+    sleep_mock.assert_awaited_once()
+    assert sleep_mock.call_args.args[0] == 12.5
+    notices = [e for e in emitted if isinstance(e, events.ModelRetryNotice)]
+    assert len(notices) == 1
+    assert notices[0].delay_s == 12.5
+    assert "429" in notices[0].reason
+    answer = "".join(e.text for e in emitted if isinstance(e, events.AssistantTextDelta))
+    assert answer == "after rate limit"
+
+
+async def test_preserves_tool_calls_across_mid_leg_503_without_reexecuting(agent):
+    """A mid-leg 503 after tool calls (and partial stream) resumes without re-running tools."""
+    from pydantic_ai.exceptions import ModelHTTPError, ModelUnavailableError
+
+    tool_runs = 0
+
+    @agent.tool_plain
+    def read_once() -> str:
+        nonlocal tool_runs
+        tool_runs += 1
+        return f"tool-output-{tool_runs}"
+
+    emitted: list[events.Event] = []
+    handler = AgentTurnHandler(
+        agent, deps=_deps(emitted.append), max_retries=3, retry_initial_delay_s=0.0
+    )
+
+    calls = 0
+    seen_last_parts: list[list[str]] = []
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[object]:
+        nonlocal calls
+        calls += 1
+        seen_last_parts.append([type(p).__name__ for p in messages[-1].parts])
+        if calls == 1:
+            yield {0: DeltaToolCall(name="read_once", json_args="{}")}
+        elif calls == 2:
+            yield "partial "
+            raise ModelHTTPError.for_category(
+                ModelUnavailableError,
+                status_code=503,
+                model_name="gemini",
+                body="unavailable",
+                in_stream=True,
+            )
+        else:
+            yield "final after tool"
+
+    with agent.override(model=FunctionModel(stream_function=stream_fn)):
+        runner = Runner(handler, on_event=emitted.append)
+        await runner.submit("run tool", InputIntent.STEER)
+        await runner.wait_idle()
+
+    assert tool_runs == 1
+    assert calls == 3
+    assert seen_last_parts[-1] == ["ToolReturnPart"]
+    assert not [e for e in emitted if isinstance(e, events.AgentError)]
+    answer = "".join(e.text for e in emitted if isinstance(e, events.AssistantTextDelta))
+    assert "final after tool" in answer
+
+
+async def test_deferred_resume_503_after_tool_execution_does_not_reexecute_gated_tool(
+    gated_agent,
+):
+    """A 503 on the model request after an approved gated tool resumes without re-running it."""
+    from pydantic_ai.exceptions import ModelHTTPError, ModelUnavailableError
+
+    emitted: list[events.Event] = []
+
+    async def approving_resolver(request: PermissionRequest) -> PermissionDecision:
+        return PermissionDecision.allow()
+
+    handler = AgentTurnHandler(
+        gated_agent,
+        deps=_deps(emitted.append, resolve_permission=approving_resolver),
+        max_retries=2,
+        retry_initial_delay_s=0.0,
+    )
+
+    calls = 0
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[object]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {0: DeltaToolCall(name="noop", json_args='{"text": "hi"}')}
+        elif calls == 2:
+            raise ModelHTTPError.for_category(
+                ModelUnavailableError, status_code=503, model_name="gemini", body="unavailable"
+            )
+        else:
+            yield "done after deferred 503"
+
+    with gated_agent.override(model=FunctionModel(stream_function=stream_fn)):
+        runner = Runner(handler, on_event=emitted.append)
+        await runner.submit("please noop", InputIntent.STEER)
+        await runner.wait_idle()
+
+    assert calls == 3
+    results = [e for e in emitted if isinstance(e, events.ToolResult) and e.name == "noop"]
+    assert len(results) == 1
+    assert results[0].ok is True
+    assert not [e for e in emitted if isinstance(e, events.AgentError)]
+    answer = "".join(e.text for e in emitted if isinstance(e, events.AssistantTextDelta))
+    assert answer == "done after deferred 503"
+
+
+async def test_exhausted_503_retries_surfaces_agent_error(agent):
+    """When consecutive 503s exceed ``max_retries``, Runner surfaces AgentError."""
+    from pydantic_ai.exceptions import ModelHTTPError, ModelUnavailableError
+
+    emitted: list[events.Event] = []
+    handler = AgentTurnHandler(
+        agent, deps=_deps(emitted.append), max_retries=2, retry_initial_delay_s=0.0
+    )
+
+    calls = 0
+
+    async def always_503(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        raise ModelHTTPError.for_category(
+            ModelUnavailableError, status_code=503, model_name="gemini", body="still down"
+        )
+        yield ""  # pragma: no cover - generator marker
+
+    with agent.override(model=FunctionModel(stream_function=always_503)):
+        runner = Runner(handler, on_event=emitted.append)
+        await runner.submit("hello", InputIntent.STEER)
+        await runner.wait_idle()
+
+    assert calls == 3  # 1 initial attempt + 2 retries
+    notices = [e for e in emitted if isinstance(e, events.ModelRetryNotice)]
+    assert len(notices) == 2
+    errors = [e for e in emitted if isinstance(e, events.AgentError)]
+    assert errors and "503" in errors[-1].message
+
+
+async def test_progress_between_503s_resets_consecutive_retry_budget(agent):
+    """A successful model step resets the consecutive retry counter for later steps."""
+    from pydantic_ai.exceptions import ModelHTTPError, ModelUnavailableError
+
+    @agent.tool_plain
+    def step_tool() -> str:
+        return "step-ok"
+
+    emitted: list[events.Event] = []
+    handler = AgentTurnHandler(
+        agent, deps=_deps(emitted.append), max_retries=1, retry_initial_delay_s=0.0
+    )
+
+    calls = 0
+
+    async def flaky_multi_step(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[object]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ModelHTTPError.for_category(
+                ModelUnavailableError, status_code=503, model_name="gemini", body="blip-1"
+            )
+        if calls == 2:
+            yield {0: DeltaToolCall(name="step_tool", json_args="{}")}
+            return
+        if calls == 3:
+            raise ModelHTTPError.for_category(
+                ModelUnavailableError, status_code=503, model_name="gemini", body="blip-2"
+            )
+        yield "completed both steps"
+
+    with agent.override(model=FunctionModel(stream_function=flaky_multi_step)):
+        runner = Runner(handler, on_event=emitted.append)
+        await runner.submit("do two steps", InputIntent.STEER)
+        await runner.wait_idle()
+
+    assert calls == 4
+    assert not [e for e in emitted if isinstance(e, events.AgentError)]
+    answer = "".join(e.text for e in emitted if isinstance(e, events.AssistantTextDelta))
+    assert answer == "completed both steps"
+
+
+async def test_abort_during_retry_wait_stops_at_boundary(agent):
+    """Pressing Esc while waiting to retry wakes the sleep and aborts cleanly."""
+    import asyncio
+
+    from pydantic_ai.exceptions import ModelHTTPError, ModelUnavailableError
+
+    emitted: list[events.Event] = []
+    retry_started = asyncio.Event()
+
+    def sink(event: events.Event) -> None:
+        emitted.append(event)
+        if isinstance(event, events.ModelRetryNotice):
+            retry_started.set()
+
+    handler = AgentTurnHandler(
+        agent, deps=_deps(sink), max_retries=3, retry_initial_delay_s=60.0, retry_max_delay_s=60.0
+    )
+
+    async def slow_503(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise ModelHTTPError.for_category(
+            ModelUnavailableError, status_code=503, model_name="gemini", body="down"
+        )
+        yield ""  # pragma: no cover - generator marker
+
+    with agent.override(model=FunctionModel(stream_function=slow_503)):
+        runner = Runner(handler, on_event=sink)
+        await runner.submit("hello", InputIntent.STEER)
+        await asyncio.wait_for(retry_started.wait(), timeout=2.0)
+        runner.abort()
+        await asyncio.wait_for(runner.wait_idle(), timeout=2.0)
+
+    finished = [e for e in emitted if isinstance(e, events.TurnFinished)]
+    assert finished and finished[-1].aborted is True
+    assert not [e for e in emitted if isinstance(e, events.AgentError)]

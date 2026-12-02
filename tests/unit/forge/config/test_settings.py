@@ -18,6 +18,9 @@ def test_defaults(monkeypatch):
     monkeypatch.delenv("GEMINI_MODEL", raising=False)
     s = Settings(_env_file=None)
     assert s.gemini_model == "gemini-3.5-flash-lite"
+    assert s.model_max_retries == 6
+    assert s.model_retry_initial_delay_s == 2.0
+    assert s.model_retry_max_delay_s == 60.0
     assert s.max_output_lines == 2000
     assert s.max_output_bytes == 50_000
     assert s.memory_max_lines == 200
@@ -128,3 +131,10 @@ def test_copying_env_example_to_dotenv_does_not_activate_opik(monkeypatch):
     env_example = Path(__file__).parents[4] / ".env.example"
     s = Settings(_env_file=str(env_example))
     assert s.opik_api_key.get_secret_value() == ""
+
+
+def test_env_example_lists_every_model_retry_var():
+    """Drift guard: model retry settings have matching lines in .env.example."""
+    env_example = (Path(__file__).parents[4] / ".env.example").read_text()
+    for var in ("MODEL_MAX_RETRIES", "MODEL_RETRY_INITIAL_DELAY_S", "MODEL_RETRY_MAX_DELAY_S"):
+        assert var in env_example, f"{var} missing from .env.example"

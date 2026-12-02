@@ -48,6 +48,8 @@ def render_event(event: events.Event) -> RenderableType:
         return _render_ask_user_requested(event)
     if isinstance(event, events.TaskListUpdated):
         return _render_task_list_updated(event)
+    if isinstance(event, events.ModelRetryNotice):
+        return _render_model_retry_notice(event)
     if isinstance(event, events.TurnStarted):
         return _render_turn_started(event)
     if isinstance(event, events.TurnFinished):
@@ -129,6 +131,14 @@ def _render_turn_finished(event: events.TurnFinished) -> Text:
     if event.aborted:
         return Text("[aborted]", style="dim yellow")
     return Text("[done]", style="dim green")
+
+
+def _render_model_retry_notice(event: events.ModelRetryNotice) -> Text:
+    """A dim yellow notice that a transient model error triggered an automatic retry."""
+    return Text(
+        f"[retrying in {event.delay_s:.1f}s ({event.attempt}/{event.max_attempts}): {event.reason}]",
+        style="dim yellow",
+    )
 
 
 def _render_agent_error(event: events.AgentError) -> Text:

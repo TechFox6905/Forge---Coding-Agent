@@ -21,6 +21,7 @@ ALL_EVENT_TYPES = [
     events.PermissionRequested,
     events.AskUserRequested,
     events.TaskListUpdated,
+    events.ModelRetryNotice,
     events.AgentError,
 ]
 
@@ -36,6 +37,7 @@ def test_every_event_kind_discriminant_is_unique():
         events.PermissionRequested(tool_call_id="t", name="bash", args=""),
         events.AskUserRequested(tool_call_id="t", question="?"),
         events.TaskListUpdated(),
+        events.ModelRetryNotice(attempt=1, max_attempts=6, delay_s=2.0, reason="status_code 503"),
         events.AgentError(message="boom"),
     ]
     kinds = [e.kind for e in samples]

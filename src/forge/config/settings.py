@@ -20,6 +20,9 @@ class Settings(BaseSettings):
     # --- Inference: Gemini (see AGENTS.md). M2 adds OpenRouter / Modal behind a gateway. ---
     gemini_api_key: SecretStr = SecretStr("")
     gemini_model: str = "gemini-3.5-flash-lite"  # config-driven; confirm the exact id at task 004
+    model_max_retries: int = 6
+    model_retry_initial_delay_s: float = 2.0
+    model_retry_max_delay_s: float = 60.0
 
     # --- Logging ---
     log_level: str = "INFO"

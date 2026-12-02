@@ -144,6 +144,21 @@ def test_render_turn_finished_marks_abort():
     assert "abort" in text.lower()
 
 
+def test_render_model_retry_notice_shows_attempt_delay_and_reason():
+    text = _render_to_text(
+        render.render_event(
+            events.ModelRetryNotice(
+                attempt=2, max_attempts=6, delay_s=4.0, reason="status_code 503"
+            )
+        )
+    )
+
+    assert "retrying" in text.lower()
+    assert "2/6" in text
+    assert "4.0s" in text
+    assert "503" in text
+
+
 def test_render_agent_error_shows_the_message():
     text = _render_to_text(render.render_event(events.AgentError(message="kaboom")))
 

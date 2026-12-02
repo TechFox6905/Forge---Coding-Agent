@@ -71,17 +71,24 @@ class Boundary(enum.Enum):
 class TurnContext:
     """What a turn handler may do while the runner drives it.
 
-    Currently just :meth:`emit` (push an event to the TUI). It is a class rather than a
-    bare callback so task 004 can widen it (history, model handle, gate) without changing
-    every handler signature.
+    Exposes :meth:`emit` to push events to the TUI and ``abort_event`` so long waits (such as
+    retry backoff) can wake immediately on cooperative abort.
     """
 
-    __slots__ = ("_sink", "prompt", "turn_id")
+    __slots__ = ("_sink", "abort_event", "prompt", "turn_id")
 
-    def __init__(self, turn_id: int, prompt: str, sink: EventSink) -> None:
+    def __init__(
+        self,
+        turn_id: int,
+        prompt: str,
+        sink: EventSink,
+        *,
+        abort_event: asyncio.Event | None = None,
+    ) -> None:
         self.turn_id = turn_id
         self.prompt = prompt
         self._sink = sink
+        self.abort_event = abort_event
 
     def emit(self, event: events.Event) -> None:
         """Stream one event to the TUI."""
@@ -102,6 +109,7 @@ class Runner:
         self.queues = InteractionQueues()
         self._phase = Phase.IDLE
         self._abort = False
+        self._abort_event = asyncio.Event()
         self._turn_task: asyncio.Task[None] | None = None
         self._next_turn_id = 0
 
@@ -135,6 +143,7 @@ class Runner:
         # --- single-flight critical section: no await before the phase is set ---
         self._phase = Phase.DISPATCHING
         self._abort = False
+        self._abort_event.clear()
         turn_id = self._next_turn_id
         self._next_turn_id += 1
         self._turn_task = asyncio.ensure_future(self._run_turn(turn_id, text))
@@ -143,6 +152,7 @@ class Runner:
     def abort(self) -> None:
         """Set the cooperative-abort flag (``Esc``); the turn stops at the next boundary."""
         self._abort = True
+        self._abort_event.set()
 
     async def wait_idle(self) -> None:
         """Block until the in-flight turn (if any) has finished and the runner is idle."""
@@ -153,7 +163,7 @@ class Runner:
     async def _run_turn(self, turn_id: int, prompt: str) -> None:
         """Drive one whole turn: phase RUNNING, then loop the handler's boundaries."""
         self._phase = Phase.RUNNING
-        ctx = TurnContext(turn_id, prompt, self._on_event)
+        ctx = TurnContext(turn_id, prompt, self._on_event, abort_event=self._abort_event)
         self._on_event(events.TurnStarted(turn_id=turn_id, prompt=prompt))
         aborted = False
 
@@ -186,4 +196,5 @@ class Runner:
             self._on_event(events.TurnFinished(turn_id=turn_id, aborted=aborted))
             self._phase = Phase.IDLE
             self._abort = False
+            self._abort_event.clear()
             self._turn_task = None
